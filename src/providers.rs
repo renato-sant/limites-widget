@@ -2,6 +2,11 @@
 
 use crate::{http, util};
 use serde_json::Value;
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct Limit {
@@ -40,7 +45,7 @@ pub struct Provider {
     pub fetch: fn(Option<String>) -> Fetched,
 }
 
-pub const PROVIDERS: [Provider; 4] = [
+pub const PROVIDERS: [Provider; 5] = [
     Provider {
         id: "claude",
         menu: "Claude (assinatura Pro/Max)",
@@ -60,6 +65,16 @@ pub const PROVIDERS: [Provider; 4] = [
         every: 180,
         key: None,
         fetch: fetch_codex,
+    },
+    Provider {
+        id: "antigravity",
+        menu: "Antigravity (assinatura Google AI)",
+        caption: "Antigravity",
+        tag: "AG",
+        color: 0x4FC3F7,
+        every: 300,
+        key: None,
+        fetch: fetch_antigravity,
     },
     Provider {
         id: "elevenlabs",
@@ -237,6 +252,102 @@ fn fetch_codex(_: Option<String>) -> Fetched {
     Ok((limits, v["plan_type"].as_str().map(capitalize)))
 }
 
+// ---------- Antigravity (assinatura Google AI) ----------
+
+/// Pergunta a cota ao CLI oficial (`agy usage`), que cuida do próprio login.
+fn fetch_antigravity(_: Option<String>) -> Fetched {
+    let (ok, out) = run_agy(Duration::from_secs(30))?;
+    parse_antigravity(&out).map(|l| (l, None)).map_err(|e| {
+        if ok { e } else { "sem resposta do agy · abra o agy e confira o login".into() }
+    })
+}
+
+/// Executa `agy usage` sem janela e devolve (saiu com sucesso, stdout).
+fn run_agy(timeout: Duration) -> Result<(bool, String), String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::var_os("LIMITES_AGY")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("agy").join("bin").join("agy.exe");
+            p.exists().then_some(p)
+        })
+        .unwrap_or_else(|| "agy.exe".into());
+    let mut child = Command::new(exe)
+        // Log fixo, sobrescrito: sem isto o agy cria um arquivo novo a cada consulta.
+        .arg("--log-file")
+        .arg(std::env::temp_dir().join("limites-widget-agy.log"))
+        .args(["usage", "--output-format", "json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|_| "instale o Antigravity CLI (agy)".to_string())?;
+
+    // Lê em outra thread para o prazo valer mesmo se o agy travar.
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut pipe) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    }
+    let Ok(buf) = rx.recv_timeout(timeout) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("o agy demorou a responder".into());
+    };
+    let ok = child.wait().is_ok_and(|s| s.success());
+    Ok((ok, String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// % usado de uma janela. O agy informa a fração restante; se ela faltar mas houver
+/// reset marcado, a cota está zerada (campo zero omitido).
+fn agy_used(b: &Value) -> Option<f64> {
+    let left = match b["remaining_fraction"].as_f64() {
+        Some(f) => f,
+        None if b["reset_time"].is_string() => 0.0,
+        None => return None,
+    };
+    Some(((1.0 - left) * 100.0).clamp(0.0, 100.0))
+}
+
+/// Os modelos Gemini e os de terceiros (Claude/GPT) têm cotas separadas: os anéis
+/// mostram a do Gemini e o detalhe, a de terceiros na mesma janela.
+fn parse_antigravity(out: &str) -> Result<Vec<Limit>, String> {
+    let v: Value = serde_json::from_str(out.trim()).map_err(|_| "resposta ilegível".to_string())?;
+    let buckets: Vec<&Value> = v["command"]["data"]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g["buckets"].as_array())
+        .flatten()
+        .collect();
+    let find = |id: &str| buckets.iter().copied().find(|b| b["id"].as_str() == Some(id));
+
+    let limits: Vec<Limit> = [
+        ("gemini-5h", "3p-5h", "5H", "Antigravity · 5 horas"),
+        ("gemini-weekly", "3p-weekly", "7D", "Antigravity · semanal"),
+    ]
+    .iter()
+    .filter_map(|(gemini, third, tag, title)| {
+        let b = find(gemini)?;
+        Some(Limit {
+            tag: (*tag).into(),
+            title: (*title).into(),
+            pct: Some(agy_used(b)?),
+            resets: b["reset_time"].as_str().and_then(util::parse_rfc3339),
+            detail: find(third).and_then(agy_used).map(|p| format!("Gemini · Claude/GPT: {p:.0}%")),
+        })
+    })
+    .collect();
+    if limits.is_empty() {
+        return Err("formato de resposta mudou".into());
+    }
+    Ok(limits)
+}
+
 // ---------- ElevenLabs ----------
 
 fn fetch_eleven(key: Option<String>) -> Fetched {
@@ -344,6 +455,39 @@ mod tests {
         assert_eq!(l.tag, "7D");
         assert_eq!(l.resets, Some(1060));
         assert!(parse_codex_window(&Value::Null, "5H", 0).is_none());
+    }
+
+    #[test]
+    fn cota_antigravity() {
+        let l = parse_antigravity(
+            r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+              {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-11-30T05:59:59Z"},
+              {"id":"gemini-5h","window":"5h","reset_time":"2026-11-30T05:59:59Z"}]},
+            {"name":"Claude and GPT models","buckets":[
+              {"id":"3p-weekly","window":"weekly","remaining_fraction":0.5},
+              {"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(l.len(), 2);
+        assert_eq!((l[0].tag.as_str(), l[0].pct), ("5H", Some(100.0)));
+        assert_eq!((l[1].tag.as_str(), l[1].pct), ("7D", Some(25.0)));
+        assert_eq!(l[1].resets, Some(1_796_018_399));
+        assert_eq!(l[0].detail.as_deref(), Some("Gemini · Claude/GPT: 0%"));
+        assert_eq!(l[1].detail.as_deref(), Some("Gemini · Claude/GPT: 50%"));
+        assert!(parse_antigravity("{}").is_err());
+        assert!(parse_antigravity("").is_err());
+    }
+
+    /// Consulta real: `cargo test -- --ignored agy_de_verdade --nocapture`.
+    #[test]
+    #[ignore]
+    fn agy_de_verdade() {
+        let (l, _) = fetch_antigravity(None).unwrap();
+        for x in &l {
+            println!("{} {:?} {:?} {:?}", x.tag, x.pct, x.resets.map(util::fmt_reset), x.detail);
+        }
+        assert_eq!(l.len(), 2);
     }
 
     #[test]

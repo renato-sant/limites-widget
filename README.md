@@ -6,6 +6,7 @@ Widget de canto de tela para Windows que mostra o uso dos limites de ferramentas
 |---|---|---|
 | **5H** / **7D** (laranja) | Claude Pro/Max: janela de 5 h e semanal (+ Opus/Sonnet se o plano tiver) | automática, pelo login do Claude Code |
 | **5H** / **7D** (verde) | Codex / ChatGPT: janela de 5 h e semanal | automática, pelo login do Codex CLI |
+| **5H** / **7D** (azul-claro) | Antigravity (Google AI Pro/Ultra): janela de 5 h e semanal dos modelos Gemini; o detalhe mostra a cota separada de Claude/GPT | automática, pelo Antigravity CLI (`agy`) instalado e com login |
 | **EL** (roxo) | ElevenLabs: créditos do mês | chave de API (User → Read) |
 | **OR** (azul) | OpenRouter: limite de crédito da chave (ou gasto do mês) | chave de API |
 
@@ -30,7 +31,9 @@ As chaves são cifradas com DPAPI (só o seu usuário do Windows decifra) em `%A
 
 Claude e Codex usam endpoints **não oficiais** (os mesmos que os CLIs usam) e só leem os arquivos de login, sem nunca renovar nem gravar tokens. Se mudarem, o anel fica cinza com um aviso.
 
-Consultas: Claude e Codex a cada 3 min, serviços com chave a cada 5 min, e ao passar o mouse se o dado tiver mais de 1 min.
+O Antigravity é consultado pelo comando oficial `agy usage`, em segundo plano; o widget não lê o login do Google.
+
+Consultas: Claude e Codex a cada 3 min, Antigravity e serviços com chave a cada 5 min, e ao passar o mouse se o dado tiver mais de 1 min.
 
 ## Compilar
 
@@ -43,7 +46,7 @@ cargo test --release
 
 A crate `windows` está fixada em 0.58 (como no MonitorBT): a partir da 0.61 o toolchain GNU exige binutils.
 
-Variáveis úteis para desenvolvimento: `LIMITES_NO_INSTALL=1` pula a oferta de instalação; `LIMITES_CLAUDE_CREDENTIALS` e `LIMITES_CODEX_AUTH` apontam para outros arquivos de login.
+Variáveis úteis para desenvolvimento: `LIMITES_NO_INSTALL=1` pula a oferta de instalação; `LIMITES_CLAUDE_CREDENTIALS` e `LIMITES_CODEX_AUTH` apontam para outros arquivos de login; `LIMITES_AGY` aponta para outro `agy.exe`.
 
 ## Adicionar um serviço
 
